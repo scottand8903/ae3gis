@@ -1,19 +1,26 @@
-import { DeviceConfig, Node, Link, Template, Project } from "../types/topology";
+import { DeviceConfig, Node, Link, Template, Project, ScriptAssignment, DefaultScript } from "../types/topology";
 
-// Configuration constants
+// Node with scripts for internal use
+interface NodeWithScripts extends Node {
+  default_scripts?: DefaultScript[];
+}
+
+// Configuration constants - aligned with positionCalculator.ts
+// GNS3 uses screen coordinates: positive Y = down, negative Y = up
 const LAYOUT_CONFIG = {
-  IT_SWITCH_Y: 100,
-  OT_SWITCH_Y: -150,
+  // Switch positions (IT at top = negative Y, OT at bottom = positive Y)
+  IT_SWITCH_Y: -150,       // Between IT layer and center
+  OT_SWITCH_Y: 150,        // Between center and OT layer
   SWITCH_SPACING: 400,
   DEVICE_SPACING_X: 120,
   DEVICE_SPACING_Y: 70,
-  IT_DEVICE_OFFSET_Y: 60,
-  OT_DEVICE_OFFSET_Y: -60,
+  IT_DEVICE_OFFSET_Y: -100,  // IT devices go UP (more negative)
+  OT_DEVICE_OFFSET_Y: 100,   // OT devices go DOWN (more positive)
   IT_GRID_COLUMNS: 2,
   OT_GRID_ROWS: 2,
   BOUNDS: {
-    IT: { X_MIN: -1000, X_MAX: 945, Y_MIN: 50, Y_MAX: 470 },
-    OT: { X_MIN: -1000, X_MAX: 945, Y_MIN: -505, Y_MAX: -50 },
+    IT: { X_MIN: -1000, X_MAX: 945, Y_MIN: -600, Y_MAX: -100 },  // Negative Y range for IT
+    OT: { X_MIN: -1000, X_MAX: 945, Y_MIN: 100, Y_MAX: 600 },    // Positive Y range for OT
   },
 } as const;
 
@@ -43,17 +50,17 @@ const positionDevicesInGrid = (
   const devicesPerSwitch = Math.ceil(devices.length / switches.length);
   const { DEVICE_SPACING_X, DEVICE_SPACING_Y, SWITCH_SPACING } = LAYOUT_CONFIG;
 
+  // IT devices go UP (negative Y direction), OT devices go DOWN (positive Y direction)
   const gridConfig = isITZone
     ? {
         columns: LAYOUT_CONFIG.IT_GRID_COLUMNS,
         baseY: LAYOUT_CONFIG.IT_SWITCH_Y + LAYOUT_CONFIG.IT_DEVICE_OFFSET_Y,
+        yDirection: -1,  // Additional rows go up (more negative)
       }
     : {
         columns: Math.ceil(devicesPerSwitch / LAYOUT_CONFIG.OT_GRID_ROWS),
-        baseY:
-          LAYOUT_CONFIG.OT_SWITCH_Y +
-          LAYOUT_CONFIG.OT_DEVICE_OFFSET_Y -
-          DEVICE_SPACING_Y,
+        baseY: LAYOUT_CONFIG.OT_SWITCH_Y + LAYOUT_CONFIG.OT_DEVICE_OFFSET_Y,
+        yDirection: 1,   // Additional rows go down (more positive)
       };
 
   devices.forEach((device, index) => {
@@ -81,7 +88,7 @@ const positionDevicesInGrid = (
       : (col - (gridConfig.columns - 1) / 2) * DEVICE_SPACING_X;
 
     const x = switchX + xOffset;
-    const y = gridConfig.baseY + row * DEVICE_SPACING_Y;
+    const y = gridConfig.baseY + (row * DEVICE_SPACING_Y * gridConfig.yDirection);
 
     // Apply bounds
     const bounds = isITZone ? LAYOUT_CONFIG.BOUNDS.IT : LAYOUT_CONFIG.BOUNDS.OT;
@@ -232,9 +239,10 @@ export const generateTopologyJSON = (
   otDevices: DeviceConfig[],
   firewallConfig: DeviceConfig,
   templates: Template[],
-  selectedProject: Project | null
+  selectedProject: Project | null,
+  scriptAssignments: ScriptAssignment[] = []
 ) => {
-  const nodes: Node[] = [];
+  const nodes: NodeWithScripts[] = [];
 
   // Extract GNS3 server IP
   const gns3Url = currentIP;
@@ -242,19 +250,35 @@ export const generateTopologyJSON = (
     .replace(/^https?:\/\//, "")
     .replace(/:\d+.*$/, "");
 
+  // Helper to get scripts for a device type
+  const getScriptsForDeviceType = (deviceName: string): DefaultScript[] => {
+    return scriptAssignments
+      .filter((a) => a.deviceType === deviceName)
+      .map((a) => ({
+        script_id: a.scriptId,
+        remote_path: a.remotePath,
+        priority: a.priority,
+      }));
+  };
+
   // Helper to add devices
   const addDevices = (devices: DeviceConfig[], zone: "IT" | "OT") => {
     devices.forEach((device) => {
       if (device.count > 0) {
+        const scripts = getScriptsForDeviceType(device.name);
         for (let i = 0; i < device.count; i++) {
-          nodes.push({
+          const node: NodeWithScripts = {
             node_id: `${device.name}_${i + 1}`,
             name: `${device.name}_${i + 1}`,
             template_id: device.templateId,
             x: 0,
             y: 0,
             zone: zone,
-          });
+          };
+          if (scripts.length > 0) {
+            node.default_scripts = scripts;
+          }
+          nodes.push(node);
         }
       }
     });
@@ -266,15 +290,20 @@ export const generateTopologyJSON = (
 
   // Add firewall
   if (firewallConfig.count > 0) {
+    const firewallScripts = getScriptsForDeviceType("Firewall");
     for (let i = 0; i < firewallConfig.count; i++) {
-      nodes.push({
+      const node: NodeWithScripts = {
         node_id: `Firewall_${i + 1}`,
         name: `Firewall_${i + 1}`,
         template_id: firewallConfig.templateId,
         x: 0,
         y: 0,
         zone: "DMZ",
-      });
+      };
+      if (firewallScripts.length > 0) {
+        node.default_scripts = firewallScripts;
+      }
+      nodes.push(node);
     }
   }
 
